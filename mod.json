@@ -1,14 +1,19 @@
 {
-    "geode": "4.0.0",
+    "geode": "6.1.0",
     "gd": {
-        "win": "2.2074",
-        "android": "2.2074",
-        "mac": "2.2074",
-        "ios": "2.2074"
+        "win": "2.2091",
+        "android": "2.2091",
+        "mac": "2.2091",
+        "ios": "2.2091"
     },
     "id": "artemis13.glassedit-tools",
     "name": "GlassEdit Tools",
     "version": "v1.0.0",
     "developer": "Artemis13",
-    "description": "Custom Liquid Glass UI toolkit for the Level Editor featuring Random Rotate and Circular Object Array generator."
+    "description": "Custom Liquid Glass UI toolkit for the Level Editor featuring Random Rotate and Circular Object Array generator.",
+    "tags": [
+        "editor",
+        "interface",
+        "utility"
+    ]
 }
