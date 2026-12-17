@@ -13,7 +13,8 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Setup Geode SDK
+      - name: Build Geode Mod
+        id: build
         uses: geode-sdk/build-geode-mod@main
         with:
           sdk: nightly
@@ -21,6 +22,5 @@ jobs:
       - name: Upload .geode artifact
         uses: actions/upload-artifact@v4
         with:
-          name: GlassEditTools-win
-          path: "**/*.geode"
-          if-no-files-found: warn
+          name: GlassEditTools-geode
+          path: ${{ steps.build.outputs.build-output }}
