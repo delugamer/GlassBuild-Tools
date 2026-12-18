@@ -1,171 +1,292 @@
 #include <Geode/Geode.hpp>
 #include <Geode/modify/EditorUI.hpp>
-#include <Geode/modify/LevelEditorLayer.hpp>
 #include <random>
 #include <cmath>
+#include <vector>
+#include <string>
 
 using namespace geode::prelude;
 
-// Estado global de las opciones del mod
-namespace GlassConfig {
+namespace GlassState {
     bool randomRotate = false;
     bool circularObjects = false;
-    int circleCount = 12;      // Cantidad de objetos en el circulo
-    float circleRadius = 90.f; // Radio en unidades del editor (30 = 1 bloque)
-    bool isGenerating = false; // Evita bucle infinito al duplicar objetos
+    int circleCount = 12;
+    float circleRadius = 90.f;
+    bool isSpawningCircle = false;
+
+    // Historial de cambios y acciones del mod (se actualiza cada vez que hacemos cambios o usas funciones)
+    std::vector<std::string> changelogEntries = {
+        "[v1.1.0] Boton reducido a 28x28 y mejor posicionado.",
+        "[v1.1.0] UI Liquid Glass mas limpia con pestanas.",
+        "[v1.1.0] Agregado menu Changelog en vivo.",
+        "[v1.1.0] Corregido bug de bucle en Circular Objects.",
+        "[v1.0.0] Random Rotate y Circular Objects iniciales."
+    };
+
+    void addLog(const std::string& entry) {
+        changelogEntries.insert(changelogEntries.begin(), entry);
+        if (changelogEntries.size() > 14) {
+            changelogEntries.pop_back();
+        }
+    }
 }
 
-// Utilidad para dibujar un rectangulo con bordes redondeados y efecto cristal
-static void drawGlassRect(
+// Dibuja capsula/panel estilo Liquid Glass con borde refractivo y brillo curvo
+static void drawLiquidBubble(
     CCDrawNode* draw,
     CCPoint origin,
     CCSize size,
     float radius,
-    ccColor4F fillColor,
-    float borderWidth,
-    ccColor4F borderColor
+    ccColor4F fill,
+    ccColor4F rimLight,
+    bool withGloss = true
 ) {
-    int segments = 12;
-    std::vector<CCPoint> verts;
-    float x = origin.x;
-    float y = origin.y;
-    float w = size.width;
-    float h = size.height;
+    if (!draw) return;
+    draw->clear();
 
-    auto addCorner = [&](float cx, float cy, float startAngle) {
-        for (int i = 0; i <= segments; ++i) {
-            float angle = startAngle + (M_PI_2 * i) / segments;
-            verts.push_back(ccp(cx + std::cos(angle) * radius, cy + std::sin(angle) * radius));
+    const int segs = 14;
+    const float maxR = std::min({radius, size.width * 0.5f, size.height * 0.5f});
+    std::vector<CCPoint> poly;
+    poly.reserve((segs + 1) * 4);
+
+    float x0 = origin.x;
+    float y0 = origin.y;
+    float x1 = origin.x + size.width;
+    float y1 = origin.y + size.height;
+
+    auto pushArc = [&](float cx, float cy, float a0, float a1) {
+        for (int i = 0; i <= segs; ++i) {
+            float t = static_cast<float>(i) / static_cast<float>(segs);
+            float ang = a0 + (a1 - a0) * t;
+            poly.push_back(ccp(cx + std::cos(ang) * maxR, cy + std::sin(ang) * maxR));
         }
     };
 
-    addCorner(x + w - radius, y + h - radius, 0.f);
-    addCorner(x + radius, y + h - radius, M_PI_2);
-    addCorner(x + radius, y + radius, M_PI);
-    addCorner(x + w - radius, y + radius, 3.f * M_PI_2);
+    pushArc(x1 - maxR, y1 - maxR, 0.f, static_cast<float>(M_PI_2));
+    pushArc(x0 + maxR, y1 - maxR, static_cast<float>(M_PI_2), static_cast<float>(M_PI));
+    pushArc(x0 + maxR, y0 + maxR, static_cast<float>(M_PI), static_cast<float>(3.0 * M_PI_2));
+    pushArc(x1 - maxR, y0 + maxR, static_cast<float>(3.0 * M_PI_2), static_cast<float>(2.0 * M_PI));
 
-    draw->drawPolygon(verts.data(), verts.size(), fillColor, borderWidth, borderColor);
+    draw->drawPolygon(poly.data(), poly.size(), fill, 1.3f, rimLight);
+
+    if (withGloss && size.height > 18.f && size.width > 24.f) {
+        // Reflejo superior tipo burbuja de cristal
+        float gx = x0 + maxR * 0.6f;
+        float gy = y1 - std::max(7.f, size.height * 0.22f);
+        float gw = std::max(10.f, size.width - maxR * 1.2f);
+        float gh = std::min(10.f, size.height * 0.16f);
+        ccColor4F glossCol{1.f, 1.f, 1.f, 0.16f};
+        CCPoint glossPoly[4] = {
+            ccp(gx, gy),
+            ccp(gx + gw, gy),
+            ccp(gx + gw - 3.f, gy + gh),
+            ccp(gx + 3.f, gy + gh)
+        };
+        draw->drawPolygon(glossPoly, 4, glossCol, 0.f, glossCol);
+    }
 }
 
-// Menu flotante estilo Liquid Glass construido 100% a mano
-class LiquidGlassMenu : public CCLayer {
+class GlassEditorPopup : public CCLayer {
 protected:
-    CCNode* m_panel = nullptr;
-    CCDrawNode* m_rotToggleBg = nullptr;
-    CCDrawNode* m_rotKnob = nullptr;
-    CCDrawNode* m_circToggleBg = nullptr;
-    CCDrawNode* m_circKnob = nullptr;
-    CCLabelBMFont* m_countLabel = nullptr;
-    CCLabelBMFont* m_radiusLabel = nullptr;
+    CCNode* m_card = nullptr;
+    CCNode* m_toolsTabContent = nullptr;
+    CCNode* m_logTabContent = nullptr;
 
-    void updateToggleVisuals() {
-        // Toggle Random Rotate
-        if (m_rotToggleBg && m_rotKnob) {
-            m_rotToggleBg->clear();
-            m_rotKnob->clear();
-            ccColor4F bgCol = GlassConfig::randomRotate
-                ? ccColor4F{0.18f, 0.78f, 1.0f, 0.55f}
-                : ccColor4F{1.0f, 1.0f, 1.0f, 0.14f};
-            ccColor4F borderCol = GlassConfig::randomRotate
-                ? ccColor4F{0.55f, 0.92f, 1.0f, 0.90f}
-                : ccColor4F{1.0f, 1.0f, 1.0f, 0.35f};
+    CCDrawNode* m_tabToolsBg = nullptr;
+    CCDrawNode* m_tabLogBg = nullptr;
 
-            drawGlassRect(m_rotToggleBg, ccp(0, 0), CCSize(46, 24), 12.f, bgCol, 1.2f, borderCol);
-            float knobX = GlassConfig::randomRotate ? 34.f : 12.f;
-            m_rotKnob->drawDot(ccp(knobX, 12.f), 8.5f, ccColor4F{1.f, 1.f, 1.f, 0.95f});
+    CCDrawNode* m_rotTrack = nullptr;
+    CCDrawNode* m_rotThumb = nullptr;
+
+    CCDrawNode* m_circTrack = nullptr;
+    CCDrawNode* m_circThumb = nullptr;
+
+    CCLabelBMFont* m_countVal = nullptr;
+    CCLabelBMFont* m_radiusVal = nullptr;
+
+    int m_activeTab = 0; // 0 = Tools, 1 = Changelog
+
+    void refreshUI() {
+        bool isTools = (m_activeTab == 0);
+        if (m_toolsTabContent) m_toolsTabContent->setVisible(isTools);
+        if (m_logTabContent) m_logTabContent->setVisible(!isTools);
+
+        // Estilo de pestanas tipo cristal
+        drawLiquidBubble(
+            m_tabToolsBg,
+            ccp(0, 0),
+            CCSize(116.f, 22.f),
+            11.f,
+            isTools ? ccColor4F{0.22f, 0.72f, 1.0f, 0.42f} : ccColor4F{1.f, 1.f, 1.f, 0.08f},
+            isTools ? ccColor4F{0.75f, 0.95f, 1.f, 0.85f} : ccColor4F{1.f, 1.f, 1.f, 0.28f},
+            false
+        );
+
+        drawLiquidBubble(
+            m_tabLogBg,
+            ccp(0, 0),
+            CCSize(116.f, 22.f),
+            11.f,
+            !isTools ? ccColor4F{0.62f, 0.45f, 1.0f, 0.42f} : ccColor4F{1.f, 1.f, 1.f, 0.08f},
+            !isTools ? ccColor4F{0.85f, 0.72f, 1.f, 0.85f} : ccColor4F{1.f, 1.f, 1.f, 0.28f},
+            false
+        );
+
+        // Switch Random Rotate
+        drawLiquidBubble(
+            m_rotTrack,
+            ccp(0, 0),
+            CCSize(42.f, 20.f),
+            10.f,
+            GlassState::randomRotate ? ccColor4F{0.15f, 0.78f, 1.0f, 0.50f} : ccColor4F{1.f, 1.f, 1.f, 0.12f},
+            GlassState::randomRotate ? ccColor4F{0.65f, 0.94f, 1.f, 0.90f} : ccColor4F{1.f, 1.f, 1.f, 0.35f},
+            false
+        );
+        if (m_rotThumb) {
+            m_rotThumb->clear();
+            float tx = GlassState::randomRotate ? 32.f : 10.f;
+            m_rotThumb->drawDot(ccp(tx, 10.f), 7.f, ccColor4F{1.f, 1.f, 1.f, 0.95f});
         }
 
-        // Toggle Circular Objects
-        if (m_circToggleBg && m_circKnob) {
-            m_circToggleBg->clear();
-            m_circKnob->clear();
-            ccColor4F bgCol = GlassConfig::circularObjects
-                ? ccColor4F{0.62f, 0.38f, 1.0f, 0.58f}
-                : ccColor4F{1.0f, 1.0f, 1.0f, 0.14f};
-            ccColor4F borderCol = GlassConfig::circularObjects
-                ? ccColor4F{0.82f, 0.65f, 1.0f, 0.90f}
-                : ccColor4F{1.0f, 1.0f, 1.0f, 0.35f};
-
-            drawGlassRect(m_circToggleBg, ccp(0, 0), CCSize(46, 24), 12.f, bgCol, 1.2f, borderCol);
-            float knobX = GlassConfig::circularObjects ? 34.f : 12.f;
-            m_circKnob->drawDot(ccp(knobX, 12.f), 8.5f, ccColor4F{1.f, 1.f, 1.f, 0.95f});
+        // Switch Circular Objects
+        drawLiquidBubble(
+            m_circTrack,
+            ccp(0, 0),
+            CCSize(42.f, 20.f),
+            10.f,
+            GlassState::circularObjects ? ccColor4F{0.62f, 0.38f, 1.0f, 0.52f} : ccColor4F{1.f, 1.f, 1.f, 0.12f},
+            GlassState::circularObjects ? ccColor4F{0.85f, 0.70f, 1.f, 0.90f} : ccColor4F{1.f, 1.f, 1.f, 0.35f},
+            false
+        );
+        if (m_circThumb) {
+            m_circThumb->clear();
+            float tx = GlassState::circularObjects ? 32.f : 10.f;
+            m_circThumb->drawDot(ccp(tx, 10.f), 7.f, ccColor4F{1.f, 1.f, 1.f, 0.95f});
         }
 
-        if (m_countLabel) {
-            m_countLabel->setString(fmt::format("{}", GlassConfig::circleCount).c_str());
+        if (m_countVal) {
+            m_countVal->setString(fmt::format("{}", GlassState::circleCount).c_str());
         }
-        if (m_radiusLabel) {
-            m_radiusLabel->setString(fmt::format("{:.0f}", GlassConfig::circleRadius).c_str());
+        if (m_radiusVal) {
+            m_radiusVal->setString(fmt::format("{:.0f}", GlassState::circleRadius).c_str());
+        }
+
+        rebuildChangelogList();
+    }
+
+    void rebuildChangelogList() {
+        if (!m_logTabContent) return;
+        m_logTabContent->removeAllChildren();
+
+        float startY = 82.f;
+        int maxLines = std::min<int>(6, static_cast<int>(GlassState::changelogEntries.size()));
+        for (int i = 0; i < maxLines; ++i) {
+            auto line = CCLabelBMFont::create(GlassState::changelogEntries[i].c_str(), "chatFont.fnt");
+            line->setAnchorPoint(ccp(0.f, 0.5f));
+            line->setScale(0.76f);
+            line->setPosition(ccp(18.f, startY - i * 15.f));
+            if (i == 0) {
+                line->setColor(ccc3(150, 235, 255));
+            }
+            m_logTabContent->addChild(line);
         }
     }
 
-    CCMenuItemSpriteExtra* createGlassPillButton(const char* text, CCSize size, SEL_MenuHandler callback) {
-        auto container = CCNode::create();
-        container->setContentSize(size);
+    CCMenuItemSpriteExtra* makePillBtn(const char* label, CCSize sz, SEL_MenuHandler cb) {
+        auto box = CCNode::create();
+        box->setContentSize(sz);
 
         auto bg = CCDrawNode::create();
-        drawGlassRect(
+        drawLiquidBubble(
             bg,
             ccp(0, 0),
-            size,
-            size.height * 0.45f,
-            ccColor4F{1.f, 1.f, 1.f, 0.14f},
-            1.f,
-            ccColor4F{1.f, 1.f, 1.f, 0.45f}
+            sz,
+            sz.height * 0.45f,
+            ccColor4F{1.f, 1.f, 1.f, 0.12f},
+            ccColor4F{1.f, 1.f, 1.f, 0.45f},
+            false
         );
-        container->addChild(bg);
+        box->addChild(bg);
 
-        auto lbl = CCLabelBMFont::create(text, "bigFont.fnt");
-        lbl->setScale(0.38f);
-        lbl->setPosition(size / 2);
-        container->addChild(lbl);
+        auto txt = CCLabelBMFont::create(label, "bigFont.fnt");
+        txt->setScale(0.32f);
+        txt->setPosition(sz / 2);
+        box->addChild(txt);
 
-        return CCMenuItemSpriteExtra::create(container, this, callback);
+        return CCMenuItemSpriteExtra::create(box, this, cb);
     }
 
-    void onToggleRandomRotate(CCObject*) {
-        GlassConfig::randomRotate = !GlassConfig::randomRotate;
-        updateToggleVisuals();
+    void onTabTools(CCObject*) {
+        m_activeTab = 0;
+        refreshUI();
+    }
+
+    void onTabLog(CCObject*) {
+        m_activeTab = 1;
+        refreshUI();
+    }
+
+    void onToggleRandom(CCObject*) {
+        GlassState::randomRotate = !GlassState::randomRotate;
+        GlassState::addLog(
+            std::string("[Live] Random Rotate: ") + (GlassState::randomRotate ? "ON" : "OFF")
+        );
+        refreshUI();
     }
 
     void onToggleCircular(CCObject*) {
-        GlassConfig::circularObjects = !GlassConfig::circularObjects;
-        updateToggleVisuals();
+        GlassState::circularObjects = !GlassState::circularObjects;
+        GlassState::addLog(
+            std::string("[Live] Circular Objects: ") + (GlassState::circularObjects ? "ON" : "OFF")
+        );
+        refreshUI();
     }
 
-    void onCountMinus(CCObject*) {
-        if (GlassConfig::circleCount > 3) GlassConfig::circleCount--;
-        updateToggleVisuals();
-    }
-
-    void onCountPlus(CCObject*) {
-        if (GlassConfig::circleCount < 64) GlassConfig::circleCount++;
-        updateToggleVisuals();
-    }
-
-    void onRadiusMinus(CCObject*) {
-        if (GlassConfig::circleRadius > 30.f) GlassConfig::circleRadius -= 15.f;
-        updateToggleVisuals();
-    }
-
-    void onRadiusPlus(CCObject*) {
-        if (GlassConfig::circleRadius < 300.f) GlassConfig::circleRadius += 15.f;
-        updateToggleVisuals();
-    }
-
-    void onClose(CCObject*) {
-        if (m_panel) {
-            m_panel->runAction(CCSequence::create(
-                CCEaseBackIn::create(CCScaleTo::create(0.16f, 0.7f)),
-                CCCallFunc::create(this, callfunc_selector(LiquidGlassMenu::removeSelf)),
-                nullptr
-            ));
-        } else {
-            this->removeFromParent();
+    void onDecCount(CCObject*) {
+        if (GlassState::circleCount > 3) {
+            GlassState::circleCount--;
+            GlassState::addLog(fmt::format("[Live] Count: {}", GlassState::circleCount));
+            refreshUI();
         }
     }
 
-    void removeSelf() {
+    void onIncCount(CCObject*) {
+        if (GlassState::circleCount < 48) {
+            GlassState::circleCount++;
+            GlassState::addLog(fmt::format("[Live] Count: {}", GlassState::circleCount));
+            refreshUI();
+        }
+    }
+
+    void onDecRadius(CCObject*) {
+        if (GlassState::circleRadius > 30.f) {
+            GlassState::circleRadius -= 15.f;
+            GlassState::addLog(fmt::format("[Live] Radius: {:.0f}", GlassState::circleRadius));
+            refreshUI();
+        }
+    }
+
+    void onIncRadius(CCObject*) {
+        if (GlassState::circleRadius < 240.f) {
+            GlassState::circleRadius += 15.f;
+            GlassState::addLog(fmt::format("[Live] Radius: {:.0f}", GlassState::circleRadius));
+            refreshUI();
+        }
+    }
+
+    void onClose(CCObject*) {
+        if (m_card) {
+            m_card->runAction(CCSequence::create(
+                CCEaseBackIn::create(CCScaleTo::create(0.14f, 0.75f)),
+                CCCallFunc::create(this, callfunc_selector(GlassEditorPopup::closeImmediate)),
+                nullptr
+            ));
+        } else {
+            closeImmediate();
+        }
+    }
+
+    void closeImmediate() {
         this->removeFromParent();
     }
 
@@ -174,167 +295,179 @@ public:
         if (!CCLayer::init()) return false;
 
         this->setTouchEnabled(true);
-        this->setKeypadEnabled(true);
+        auto win = CCDirector::sharedDirector()->getWinSize();
 
-        auto winSize = CCDirector::sharedDirector()->getWinSize();
+        // Fondo muy suave para mantener el nivel visible detras
+        auto backdrop = CCLayerColor::create(ccc4(8, 12, 20, 75));
+        this->addChild(backdrop);
 
-        // Fondo sutilmente oscurecido pero transparente para ver el nivel detras
-        auto dim = CCLayerColor::create(ccc4(10, 14, 24, 95));
-        this->addChild(dim);
+        CCSize cardSize(268.f, 186.f);
+        m_card = CCNode::create();
+        m_card->setContentSize(cardSize);
+        m_card->setAnchorPoint(ccp(0.5f, 0.5f));
+        m_card->setPosition(win / 2);
+        this->addChild(m_card, 2);
 
-        // Panel central estilo Liquid Glass
-        CCSize panelSize(290.f, 225.f);
-        m_panel = CCNode::create();
-        m_panel->setContentSize(panelSize);
-        m_panel->setAnchorPoint(ccp(0.5f, 0.5f));
-        m_panel->setPosition(winSize / 2);
-        this->addChild(m_panel, 2);
-
-        // Sombra suave exterior
-        auto shadow = CCDrawNode::create();
-        drawGlassRect(
-            shadow,
-            ccp(-4.f, -6.f),
-            CCSize(panelSize.width + 8.f, panelSize.height + 8.f),
-            20.f,
-            ccColor4F{0.f, 0.f, 0.f, 0.25f},
-            0.f,
-            ccColor4F{0.f, 0.f, 0.f, 0.f}
-        );
-        m_panel->addChild(shadow, -2);
-
-        // Cuerpo principal traslucido (efecto cristal)
-        auto glassBase = CCDrawNode::create();
-        drawGlassRect(
-            glassBase,
+        // Cristal principal
+        auto body = CCDrawNode::create();
+        drawLiquidBubble(
+            body,
             ccp(0, 0),
-            panelSize,
+            cardSize,
             18.f,
-            ccColor4F{0.10f, 0.14f, 0.22f, 0.52f},
-            1.6f,
-            ccColor4F{1.0f, 1.0f, 1.0f, 0.55f}
+            ccColor4F{0.10f, 0.14f, 0.22f, 0.56f},
+            ccColor4F{0.85f, 0.95f, 1.0f, 0.65f},
+            true
         );
-        m_panel->addChild(glassBase, -1);
+        m_card->addChild(body, -1);
 
-        // Reflejo especular superior (efecto liquid glass)
-        auto highlight = CCDrawNode::create();
-        drawGlassRect(
-            highlight,
-            ccp(10.f, panelSize.height - 44.f),
-            CCSize(panelSize.width - 20.f, 34.f),
-            12.f,
-            ccColor4F{1.0f, 1.0f, 1.0f, 0.11f},
-            0.f,
-            ccColor4F{1.f, 1.f, 1.f, 0.f}
-        );
-        m_panel->addChild(highlight, 0);
-
-        // Titulo
-        auto title = CCLabelBMFont::create("GlassEdit Tools", "bigFont.fnt");
-        title->setScale(0.55f);
-        title->setPosition(ccp(panelSize.width / 2, panelSize.height - 24.f));
-        m_panel->addChild(title, 1);
+        // Encabezado compacto
+        auto header = CCLabelBMFont::create("GlassEdit", "bigFont.fnt");
+        header->setScale(0.45f);
+        header->setPosition(ccp(62.f, cardSize.height - 18.f));
+        m_card->addChild(header);
 
         auto menu = CCMenu::create();
         menu->setPosition(ccp(0, 0));
-        m_panel->addChild(menu, 2);
+        m_card->addChild(menu, 5);
 
-        // Boton cerrar (X de cristal)
-        auto closeBtn = createGlassPillButton("X", CCSize(26, 26), menu_selector(LiquidGlassMenu::onClose));
-        closeBtn->setPosition(ccp(panelSize.width - 22.f, panelSize.height - 22.f));
+        // Cerrar
+        auto closeBtn = makePillBtn("X", CCSize(22.f, 22.f), menu_selector(GlassEditorPopup::onClose));
+        closeBtn->setPosition(ccp(cardSize.width - 18.f, cardSize.height - 18.f));
         menu->addChild(closeBtn);
 
-        // --- OPCION 1: Random Rotate ---
-        auto rotLabel = CCLabelBMFont::create("Random Rotate", "bigFont.fnt");
-        rotLabel->setAnchorPoint(ccp(0, 0.5f));
-        rotLabel->setScale(0.42f);
-        rotLabel->setPosition(ccp(22.f, 148.f));
-        m_panel->addChild(rotLabel, 1);
+        // Pestanas: Tools / Changelog
+        auto tabToolsNode = CCNode::create();
+        tabToolsNode->setContentSize(CCSize(116.f, 22.f));
+        m_tabToolsBg = CCDrawNode::create();
+        tabToolsNode->addChild(m_tabToolsBg);
+        auto tabToolsLbl = CCLabelBMFont::create("Tools", "bigFont.fnt");
+        tabToolsLbl->setScale(0.30f);
+        tabToolsLbl->setPosition(ccp(58.f, 11.f));
+        tabToolsNode->addChild(tabToolsLbl);
 
-        auto rotBtnNode = CCNode::create();
-        rotBtnNode->setContentSize(CCSize(46, 24));
-        m_rotToggleBg = CCDrawNode::create();
-        m_rotKnob = CCDrawNode::create();
-        rotBtnNode->addChild(m_rotToggleBg);
-        rotBtnNode->addChild(m_rotKnob);
-
-        auto rotBtn = CCMenuItemSpriteExtra::create(
-            rotBtnNode, this, menu_selector(LiquidGlassMenu::onToggleRandomRotate)
+        auto tabToolsBtn = CCMenuItemSpriteExtra::create(
+            tabToolsNode, this, menu_selector(GlassEditorPopup::onTabTools)
         );
-        rotBtn->setPosition(ccp(panelSize.width - 45.f, 148.f));
-        menu->addChild(rotBtn);
+        tabToolsBtn->setPosition(ccp(74.f, cardSize.height - 42.f));
+        menu->addChild(tabToolsBtn);
 
-        // --- OPCION 2: Circular Objects ---
-        auto circLabel = CCLabelBMFont::create("Circular Objects", "bigFont.fnt");
-        circLabel->setAnchorPoint(ccp(0, 0.5f));
-        circLabel->setScale(0.42f);
-        circLabel->setPosition(ccp(22.f, 108.f));
-        m_panel->addChild(circLabel, 1);
+        auto tabLogNode = CCNode::create();
+        tabLogNode->setContentSize(CCSize(116.f, 22.f));
+        m_tabLogBg = CCDrawNode::create();
+        tabLogNode->addChild(m_tabLogBg);
+        auto tabLogLbl = CCLabelBMFont::create("Changelog", "bigFont.fnt");
+        tabLogLbl->setScale(0.30f);
+        tabLogLbl->setPosition(ccp(58.f, 11.f));
+        tabLogNode->addChild(tabLogLbl);
 
-        auto circBtnNode = CCNode::create();
-        circBtnNode->setContentSize(CCSize(46, 24));
-        m_circToggleBg = CCDrawNode::create();
-        m_circKnob = CCDrawNode::create();
-        circBtnNode->addChild(m_circToggleBg);
-        circBtnNode->addChild(m_circKnob);
-
-        auto circBtn = CCMenuItemSpriteExtra::create(
-            circBtnNode, this, menu_selector(LiquidGlassMenu::onToggleCircular)
+        auto tabLogBtn = CCMenuItemSpriteExtra::create(
+            tabLogNode, this, menu_selector(GlassEditorPopup::onTabLog)
         );
-        circBtn->setPosition(ccp(panelSize.width - 45.f, 108.f));
-        menu->addChild(circBtn);
+        tabLogBtn->setPosition(ccp(194.f, cardSize.height - 42.f));
+        menu->addChild(tabLogBtn);
 
-        // --- Control: Cantidad de objetos ---
-        auto cntTitle = CCLabelBMFont::create("Objects Count", "chatFont.fnt");
-        cntTitle->setAnchorPoint(ccp(0, 0.5f));
-        cntTitle->setScale(0.95f);
-        cntTitle->setPosition(ccp(22.f, 68.f));
-        m_panel->addChild(cntTitle, 1);
+        // --- CONTENIDO PESTAÑA TOOLS ---
+        m_toolsTabContent = CCNode::create();
+        m_toolsTabContent->setContentSize(cardSize);
+        m_card->addChild(m_toolsTabContent, 2);
 
-        auto cntMinus = createGlassPillButton("-", CCSize(24, 22), menu_selector(LiquidGlassMenu::onCountMinus));
-        cntMinus->setPosition(ccp(panelSize.width - 82.f, 68.f));
-        menu->addChild(cntMinus);
+        auto toolsMenu = CCMenu::create();
+        toolsMenu->setPosition(ccp(0, 0));
+        m_toolsTabContent->addChild(toolsMenu, 3);
 
-        m_countLabel = CCLabelBMFont::create("12", "bigFont.fnt");
-        m_countLabel->setScale(0.38f);
-        m_countLabel->setPosition(ccp(panelSize.width - 54.f, 68.f));
-        m_panel->addChild(m_countLabel, 1);
+        // Random Rotate
+        auto rotLbl = CCLabelBMFont::create("Random Rotate", "bigFont.fnt");
+        rotLbl->setAnchorPoint(ccp(0.f, 0.5f));
+        rotLbl->setScale(0.36f);
+        rotLbl->setPosition(ccp(18.f, 114.f));
+        m_toolsTabContent->addChild(rotLbl);
 
-        auto cntPlus = createGlassPillButton("+", CCSize(24, 22), menu_selector(LiquidGlassMenu::onCountPlus));
-        cntPlus->setPosition(ccp(panelSize.width - 26.f, 68.f));
-        menu->addChild(cntPlus);
+        auto rotSwitch = CCNode::create();
+        rotSwitch->setContentSize(CCSize(42.f, 20.f));
+        m_rotTrack = CCDrawNode::create();
+        m_rotThumb = CCDrawNode::create();
+        rotSwitch->addChild(m_rotTrack);
+        rotSwitch->addChild(m_rotThumb);
+        auto rotItem = CCMenuItemSpriteExtra::create(
+            rotSwitch, this, menu_selector(GlassEditorPopup::onToggleRandom)
+        );
+        rotItem->setPosition(ccp(cardSize.width - 38.f, 114.f));
+        toolsMenu->addChild(rotItem);
 
-        // --- Control: Radio del circulo ---
-        auto radTitle = CCLabelBMFont::create("Circle Radius", "chatFont.fnt");
-        radTitle->setAnchorPoint(ccp(0, 0.5f));
-        radTitle->setScale(0.95f);
-        radTitle->setPosition(ccp(22.f, 34.f));
-        m_panel->addChild(radTitle, 1);
+        // Circular Objects
+        auto circLbl = CCLabelBMFont::create("Circular Objects", "bigFont.fnt");
+        circLbl->setAnchorPoint(ccp(0.f, 0.5f));
+        circLbl->setScale(0.36f);
+        circLbl->setPosition(ccp(18.f, 84.f));
+        m_toolsTabContent->addChild(circLbl);
 
-        auto radMinus = createGlassPillButton("-", CCSize(24, 22), menu_selector(LiquidGlassMenu::onRadiusMinus));
-        radMinus->setPosition(ccp(panelSize.width - 82.f, 34.f));
-        menu->addChild(radMinus);
+        auto circSwitch = CCNode::create();
+        circSwitch->setContentSize(CCSize(42.f, 20.f));
+        m_circTrack = CCDrawNode::create();
+        m_circThumb = CCDrawNode::create();
+        circSwitch->addChild(m_circTrack);
+        circSwitch->addChild(m_circThumb);
+        auto circItem = CCMenuItemSpriteExtra::create(
+            circSwitch, this, menu_selector(GlassEditorPopup::onToggleCircular)
+        );
+        circItem->setPosition(ccp(cardSize.width - 38.f, 84.f));
+        toolsMenu->addChild(circItem);
 
-        m_radiusLabel = CCLabelBMFont::create("90", "bigFont.fnt");
-        m_radiusLabel->setScale(0.38f);
-        m_radiusLabel->setPosition(ccp(panelSize.width - 54.f, 34.f));
-        m_panel->addChild(m_radiusLabel, 1);
+        // Count
+        auto cntLbl = CCLabelBMFont::create("Count", "chatFont.fnt");
+        cntLbl->setAnchorPoint(ccp(0.f, 0.5f));
+        cntLbl->setScale(0.90f);
+        cntLbl->setPosition(ccp(18.f, 54.f));
+        m_toolsTabContent->addChild(cntLbl);
 
-        auto radPlus = createGlassPillButton("+", CCSize(24, 22), menu_selector(LiquidGlassMenu::onRadiusPlus));
-        radPlus->setPosition(ccp(panelSize.width - 26.f, 34.f));
-        menu->addChild(radPlus);
+        auto cMinus = makePillBtn("-", CCSize(20.f, 20.f), menu_selector(GlassEditorPopup::onDecCount));
+        cMinus->setPosition(ccp(cardSize.width - 74.f, 54.f));
+        toolsMenu->addChild(cMinus);
 
-        updateToggleVisuals();
+        m_countVal = CCLabelBMFont::create("12", "bigFont.fnt");
+        m_countVal->setScale(0.32f);
+        m_countVal->setPosition(ccp(cardSize.width - 48.f, 54.f));
+        m_toolsTabContent->addChild(m_countVal);
 
-        // Animacion de entrada elastica
-        m_panel->setScale(0.75f);
-        m_panel->runAction(CCEaseBackOut::create(CCScaleTo::create(0.22f, 1.0f)));
+        auto cPlus = makePillBtn("+", CCSize(20.f, 20.f), menu_selector(GlassEditorPopup::onIncCount));
+        cPlus->setPosition(ccp(cardSize.width - 22.f, 54.f));
+        toolsMenu->addChild(cPlus);
 
+        // Radius
+        auto radLbl = CCLabelBMFont::create("Radius", "chatFont.fnt");
+        radLbl->setAnchorPoint(ccp(0.f, 0.5f));
+        radLbl->setScale(0.90f);
+        radLbl->setPosition(ccp(18.f, 26.f));
+        m_toolsTabContent->addChild(radLbl);
+
+        auto rMinus = makePillBtn("-", CCSize(20.f, 20.f), menu_selector(GlassEditorPopup::onDecRadius));
+        rMinus->setPosition(ccp(cardSize.width - 74.f, 26.f));
+        toolsMenu->addChild(rMinus);
+
+        m_radiusVal = CCLabelBMFont::create("90", "bigFont.fnt");
+        m_radiusVal->setScale(0.32f);
+        m_radiusVal->setPosition(ccp(cardSize.width - 48.f, 26.f));
+        m_toolsTabContent->addChild(m_radiusVal);
+
+        auto rPlus = makePillBtn("+", CCSize(20.f, 20.f), menu_selector(GlassEditorPopup::onIncRadius));
+        rPlus->setPosition(ccp(cardSize.width - 22.f, 26.f));
+        toolsMenu->addChild(rPlus);
+
+        // --- CONTENIDO PESTAÑA CHANGELOG ---
+        m_logTabContent = CCNode::create();
+        m_logTabContent->setContentSize(cardSize);
+        m_card->addChild(m_logTabContent, 2);
+
+        refreshUI();
+
+        m_card->setScale(0.8f);
+        m_card->runAction(CCEaseBackOut::create(CCScaleTo::create(0.18f, 1.0f)));
         return true;
     }
 
-    static LiquidGlassMenu* create() {
-        auto ret = new LiquidGlassMenu();
+    static GlassEditorPopup* create() {
+        auto ret = new GlassEditorPopup();
         if (ret && ret->init()) {
             ret->autorelease();
             return ret;
@@ -344,91 +477,110 @@ public:
     }
 };
 
-// Hook al EditorUI para agregar el boton de cristal
-class $modify(GlassEditorUI, EditorUI) {
+// Guard seguro para evitar reentradas en createObject
+struct CircleGuard {
+    bool active = false;
+    explicit CircleGuard(bool cond) {
+        if (cond && !GlassState::isSpawningCircle) {
+            GlassState::isSpawningCircle = true;
+            active = true;
+        }
+    }
+    ~CircleGuard() {
+        if (active) {
+            GlassState::isSpawningCircle = false;
+        }
+    }
+};
+
+class $modify(GlassEditorHook, EditorUI) {
     bool init(LevelEditorLayer* editorLayer) {
         if (!EditorUI::init(editorLayer)) return false;
 
-        auto winSize = CCDirector::sharedDirector()->getWinSize();
+        auto win = CCDirector::sharedDirector()->getWinSize();
 
-        // Boton personalizado de cristal en la parte superior izquierda
-        auto btnNode = CCNode::create();
-        CCSize btnSize(40.f, 40.f);
-        btnNode->setContentSize(btnSize);
+        // Boton pequeno (28x28) estilo burbuja de cristal
+        CCSize miniSize(28.f, 28.f);
+        auto miniBox = CCNode::create();
+        miniBox->setContentSize(miniSize);
 
-        auto bg = CCDrawNode::create();
-        drawGlassRect(
-            bg,
+        auto miniBg = CCDrawNode::create();
+        drawLiquidBubble(
+            miniBg,
             ccp(0, 0),
-            btnSize,
-            12.f,
+            miniSize,
+            9.f,
             ccColor4F{0.12f, 0.18f, 0.28f, 0.55f},
-            1.4f,
-            ccColor4F{0.75f, 0.92f, 1.0f, 0.78f}
+            ccColor4F{0.80f, 0.94f, 1.0f, 0.82f},
+            true
         );
-        btnNode->addChild(bg);
+        miniBox->addChild(miniBg);
 
-        auto lbl = CCLabelBMFont::create("GE", "bigFont.fnt");
-        lbl->setScale(0.45f);
-        lbl->setPosition(btnSize / 2);
-        btnNode->addChild(lbl);
+        auto miniTxt = CCLabelBMFont::create("GE", "bigFont.fnt");
+        miniTxt->setScale(0.32f);
+        miniTxt->setPosition(miniSize / 2);
+        miniBox->addChild(miniTxt);
 
-        auto glassBtn = CCMenuItemSpriteExtra::create(
-            btnNode, this, menu_selector(GlassEditorUI::onOpenGlassMenu)
+        auto miniBtn = CCMenuItemSpriteExtra::create(
+            miniBox, this, menu_selector(GlassEditorHook::onOpenGlassPanel)
         );
-        glassBtn->setPosition(ccp(winSize.width / 2 - 190.f, winSize.height / 2 - 26.f));
+        // Posicion discreta arriba a la izquierda sin tapar controles principales
+        miniBtn->setPosition(ccp(-win.width / 2 + 26.f, win.height / 2 - 54.f));
 
-        auto menu = CCMenu::create();
-        menu->setPosition(winSize / 2);
-        menu->addChild(glassBtn);
-        menu->setID("glass-edit-menu"_spr);
-        this->addChild(menu, 100);
+        auto hostMenu = CCMenu::create();
+        hostMenu->setPosition(win / 2);
+        hostMenu->addChild(miniBtn);
+        hostMenu->setID("glassedit-mini-menu"_spr);
+        this->addChild(hostMenu, 120);
 
         return true;
     }
 
-    void onOpenGlassMenu(CCObject*) {
-        if (this->getChildByID("liquid-glass-popup"_spr)) return;
-        auto popup = LiquidGlassMenu::create();
-        popup->setID("liquid-glass-popup"_spr);
+    void onOpenGlassPanel(CCObject*) {
+        if (this->getChildByID("glassedit-popup"_spr)) return;
+        auto popup = GlassEditorPopup::create();
+        popup->setID("glassedit-popup"_spr);
         this->addChild(popup, 1000);
     }
 
     GameObject* createObject(int objectID, CCPoint position) {
-        auto obj = EditorUI::createObject(objectID, position);
-        if (!obj || GlassConfig::isGenerating) return obj;
+        if (GlassState::isSpawningCircle) {
+            return EditorUI::createObject(objectID, position);
+        }
 
-        // 1. Random Rotate
-        if (GlassConfig::randomRotate) {
+        auto obj = EditorUI::createObject(objectID, position);
+        if (!obj) return nullptr;
+
+        if (GlassState::randomRotate) {
             static std::mt19937 rng(std::random_device{}());
             std::uniform_real_distribution<float> dist(0.f, 360.f);
             obj->setRotation(dist(rng));
         }
 
-        // 2. Circular Objects
-        if (GlassConfig::circularObjects && GlassConfig::circleCount >= 3) {
-            GlassConfig::isGenerating = true;
-            float baseAngle = 360.f / GlassConfig::circleCount;
-            float radius = GlassConfig::circleRadius;
+        if (GlassState::circularObjects && GlassState::circleCount >= 3) {
+            CircleGuard guard(true);
+            if (guard.active) {
+                int count = GlassState::circleCount;
+                float radius = GlassState::circleRadius;
+                float stepDeg = 360.f / static_cast<float>(count);
 
-            // Posiciona el primer objeto en el angulo 0
-            obj->setPosition(ccp(position.x + radius, position.y));
-            obj->setRotation(0.f);
+                // Coloca el primer objeto en el borde superior/derecho del circulo
+                obj->setPosition(ccp(position.x + radius, position.y));
+                obj->setRotation(0.f);
 
-            // Crea el resto de objetos alrededor del centro
-            for (int i = 1; i < GlassConfig::circleCount; ++i) {
-                float angleDeg = baseAngle * i;
-                float angleRad = angleDeg * (M_PI / 180.f);
-                CCPoint newPos = ccp(
-                    position.x + std::cos(angleRad) * radius,
-                    position.y + std::sin(angleRad) * radius
-                );
-                auto clone = EditorUI::createObject(objectID, newPos);
-                if (clone) {
-                    clone->setRotation(-angleDeg);
+                for (int i = 1; i < count; ++i) {
+                    float deg = stepDeg * static_cast<float>(i);
+                    float rad = deg * static_cast<float>(M_PI / 180.0);
+                    CCPoint pt = ccp(
+                        position.x + std::cos(rad) * radius,
+                        position.y + std::sin(rad) * radius
+                    );
+                    auto clone = EditorUI::createObject(objectID, pt);
+                    if (clone) {
+                        clone->setRotation(-deg);
+                    }
                 }
             }
-            GlassConfig::isGenerating = false;
         }
 
         return obj;
